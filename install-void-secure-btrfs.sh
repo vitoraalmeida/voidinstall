@@ -60,7 +60,7 @@ set -Eeuo pipefail
 #
 #   DISK=/dev/nvme0n1 \
 #   USERNAME=<your-user> \
-#   HOSTNAME=<your-host> \
+#   TARGET_HOSTNAME=<your-host> \
 #   TIMEZONE=America/Bahia \
 #   SWAP_GB=32 \
 #   ./install-void-secure-btrfs.sh
@@ -83,17 +83,22 @@ set -Eeuo pipefail
 
 DISK="${DISK:-/dev/nvme0n1}"
 USERNAME="${USERNAME:-}"
-HOSTNAME="${HOSTNAME:-void}"
+TARGET_HOSTNAME="${TARGET_HOSTNAME:-void}"
 TIMEZONE="${TIMEZONE:-America/Bahia}"
 REPO="${REPO:-https://repo-fastly.voidlinux.org/current}"
 MNT="${MNT:-/mnt}"
 SWAP_GB="${SWAP_GB:-}"
+MIN_SYSTEM_GB="${MIN_SYSTEM_GB:-16}"
 ASSUME_ERASE="${ASSUME_ERASE:-}"
 LUKS_PASSPHRASE="${LUKS_PASSPHRASE:-}"
 ROOT_PASSWORD="${ROOT_PASSWORD:-}"
 USER_PASSWORD="${USER_PASSWORD:-}"
-LUKS_PASS_FILE="/run/pneuma-luks-pass"
+LUKS_PASS_FILE=""
+ROOT_PASS_FILE=""
+USER_PASS_FILE=""
 NONINTERACTIVE=no
+TARGET_MOUNTED=no
+CRYPTROOT_OPENED=no
 
 log()  { printf '\n==> %s\n' "$*"; }
 warn() { printf '\nWARNING: %s\n' "$*" >&2; }
@@ -104,17 +109,61 @@ require_cmd() {
 }
 
 cleanup() {
-    if [[ -f "$LUKS_PASS_FILE" ]]; then
-        shred -u "$LUKS_PASS_FILE" 2>/dev/null || rm -f "$LUKS_PASS_FILE"
+    local status=$?
+
+    trap - EXIT
+
+    for secret_file in "$LUKS_PASS_FILE" "$ROOT_PASS_FILE" "$USER_PASS_FILE"; do
+        if [[ -n "$secret_file" && -f "$secret_file" ]]; then
+            shred -u "$secret_file" 2>/dev/null || rm -f "$secret_file"
+        fi
+    done
+
+    if [[ "$TARGET_MOUNTED" == yes ]] && command -v umount >/dev/null 2>&1; then
+        umount -R "$MNT" 2>/dev/null || true
     fi
+
+    if [[ "$CRYPTROOT_OPENED" == yes ]] && command -v cryptsetup >/dev/null 2>&1; then
+        cryptsetup close cryptroot 2>/dev/null || true
+    fi
+
     sync || true
+    exit "$status"
 }
 trap cleanup EXIT
 
 [[ $EUID -eq 0 ]] || die "Run this installer as root."
 [[ "$(uname -m)" == "x86_64" ]] || die "This installer targets x86_64."
 [[ -d /sys/firmware/efi ]] || die "Boot the live ISO in UEFI mode."
-[[ -b "$DISK" ]] || die "Target disk does not exist: $DISK"
+require_cmd mktemp
+
+# Stage secrets before any child process is started. Environment variables are
+# visible through /proc and would otherwise be inherited by the package manager.
+if [[ -n "$ASSUME_ERASE" ]]; then
+    [[ "$ASSUME_ERASE" == "yes" ]] || die "ASSUME_ERASE must be 'yes' when set."
+    [[ -n "$LUKS_PASSPHRASE" ]] || die "ASSUME_ERASE=yes requires LUKS_PASSPHRASE."
+    [[ -n "$ROOT_PASSWORD" ]] || die "ASSUME_ERASE=yes requires ROOT_PASSWORD."
+    [[ -n "$USER_PASSWORD" ]] || die "ASSUME_ERASE=yes requires USER_PASSWORD."
+    [[ "$LUKS_PASSPHRASE$ROOT_PASSWORD$USER_PASSWORD" != *$'\n'* &&
+       "$LUKS_PASSPHRASE$ROOT_PASSWORD$USER_PASSWORD" != *$'\r'* ]] ||
+        die "Noninteractive passphrases/passwords must not contain CR or LF characters."
+
+    PREVIOUS_UMASK="$(umask)"
+    umask 077
+    LUKS_PASS_FILE="$(mktemp /run/pneuma-luks-pass.XXXXXX)"
+    ROOT_PASS_FILE="$(mktemp /run/pneuma-root-pass.XXXXXX)"
+    USER_PASS_FILE="$(mktemp /run/pneuma-user-pass.XXXXXX)"
+    printf '%s' "$LUKS_PASSPHRASE" > "$LUKS_PASS_FILE"
+    printf '%s' "$ROOT_PASSWORD" > "$ROOT_PASS_FILE"
+    printf '%s' "$USER_PASSWORD" > "$USER_PASS_FILE"
+    umask "$PREVIOUS_UMASK"
+    unset PREVIOUS_UMASK
+    unset LUKS_PASSPHRASE ROOT_PASSWORD USER_PASSWORD
+    NONINTERACTIVE=yes
+else
+    [[ -z "$LUKS_PASSPHRASE" && -z "$ROOT_PASSWORD" && -z "$USER_PASSWORD" ]] ||
+        die "LUKS_PASSPHRASE/ROOT_PASSWORD/USER_PASSWORD require ASSUME_ERASE=yes."
+fi
 
 # xbps-install must already exist in the official Void live environment.
 require_cmd xbps-install
@@ -136,7 +185,7 @@ install_live_dependencies() {
         [mount]="util-linux"
         [umount]="util-linux"
         [lsblk]="util-linux"
-        [swapoff]="util-linux"
+        [findmnt]="util-linux"
 
         [udevadm]="eudev"
 
@@ -184,7 +233,7 @@ for cmd in \
     udevadm \
     partprobe \
     lsblk \
-    swapoff \
+    findmnt \
     openssl \
     cert-to-efi-sig-list \
     sign-efi-sig-list \
@@ -197,13 +246,64 @@ done
 [[ -n "$USERNAME" ]] ||
     die "USERNAME is required (e.g. USERNAME=myuser)."
 
-case "$USERNAME" in
-    ''|*[!a-z0-9_-]*|[0-9]*) die "Invalid USERNAME: $USERNAME" ;;
+[[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] ||
+    die "Invalid USERNAME: $USERNAME"
+
+if getent passwd "$USERNAME" >/dev/null 2>&1; then
+    die "USERNAME already belongs to an account in the live environment: $USERNAME"
+fi
+
+[[ ${#TARGET_HOSTNAME} -le 253 ]] || die "TARGET_HOSTNAME is longer than 253 characters."
+[[ "$TARGET_HOSTNAME" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]] ||
+    die "Invalid TARGET_HOSTNAME: $TARGET_HOSTNAME"
+IFS=. read -r -a HOST_LABELS <<< "$TARGET_HOSTNAME"
+for HOST_LABEL in "${HOST_LABELS[@]}"; do
+    [[ -n "$HOST_LABEL" && ${#HOST_LABEL} -le 63 &&
+       "$HOST_LABEL" != -* && "$HOST_LABEL" != *- ]] ||
+        die "Invalid hostname label: $HOST_LABEL"
+done
+
+[[ -f "/usr/share/zoneinfo/$TIMEZONE" ]] ||
+    die "Unknown TIMEZONE: $TIMEZONE"
+
+[[ -d "$MNT" && ! -L "$MNT" ]] ||
+    die "MNT must be an existing, dedicated directory (not a symlink): $MNT"
+
+MNT="$(readlink -f -- "$MNT")"
+case "$MNT" in
+    /|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/run|/run/*)
+        die "Unsafe MNT path: $MNT"
+        ;;
 esac
 
-case "$HOSTNAME" in
-    ''|*[!a-zA-Z0-9.-]*) die "Invalid HOSTNAME: $HOSTNAME" ;;
-esac
+findmnt -rn -M "$MNT" >/dev/null 2>&1 &&
+    die "MNT is already a mountpoint: $MNT"
+
+[[ -z "$(ls -A "$MNT")" ]] ||
+    die "MNT must be empty before installation: $MNT"
+
+DISK="$(readlink -f -- "$DISK")"
+[[ -b "$DISK" ]] || die "Target disk does not exist: $DISK"
+[[ "$(lsblk -dnro TYPE "$DISK")" == disk ]] ||
+    die "DISK must be a whole disk, not a partition or logical volume: $DISK"
+
+LSBLK_DESCENDANTS="$(lsblk -nrpo NAME,MOUNTPOINT "$DISK")" ||
+    die "Could not enumerate target disk descendants."
+[[ -n "$LSBLK_DESCENDANTS" ]] || die "Target disk enumeration returned no devices."
+
+while read -r BLOCK_DEVICE MOUNTPOINT; do
+    [[ -z "$MOUNTPOINT" ]] ||
+        die "Target disk has a mounted descendant: $BLOCK_DEVICE at $MOUNTPOINT"
+
+    KNAME="${BLOCK_DEVICE##*/}"
+    for HOLDER in "/sys/class/block/$KNAME/holders/"*; do
+        [[ -e "$HOLDER" ]] || continue
+        die "Target disk descendant $BLOCK_DEVICE is in use by ${HOLDER##*/}."
+    done
+done <<< "$LSBLK_DESCENDANTS"
+
+[[ ! -e /dev/mapper/cryptroot ]] ||
+    die "/dev/mapper/cryptroot already exists; close it explicitly before running the installer."
 
 if [[ -z "$SWAP_GB" ]]; then
     MEM_KIB="$(awk '/MemTotal:/ {print $2}' /proc/meminfo)"
@@ -212,33 +312,18 @@ fi
 
 [[ "$SWAP_GB" =~ ^[0-9]+$ ]] || die "SWAP_GB must be an integer."
 (( SWAP_GB >= 2 )) || die "SWAP_GB must be at least 2 GiB."
+[[ "$MIN_SYSTEM_GB" =~ ^[0-9]+$ ]] || die "MIN_SYSTEM_GB must be an integer."
+(( MIN_SYSTEM_GB >= 8 )) || die "MIN_SYSTEM_GB must be at least 8 GiB."
 
-if [[ -n "$ASSUME_ERASE" ]]; then
-    [[ "$ASSUME_ERASE" == "yes" ]] || die "ASSUME_ERASE must be 'yes' when set."
-    [[ -n "$LUKS_PASSPHRASE" ]] || die "ASSUME_ERASE=yes requires LUKS_PASSPHRASE."
-    [[ -n "$ROOT_PASSWORD" ]] || die "ASSUME_ERASE=yes requires ROOT_PASSWORD."
-    [[ -n "$USER_PASSWORD" ]] || die "ASSUME_ERASE=yes requires USER_PASSWORD."
-    NONINTERACTIVE=yes
-else
-    [[ -z "$LUKS_PASSPHRASE" && -z "$ROOT_PASSWORD" && -z "$USER_PASSWORD" ]] ||
-        die "LUKS_PASSPHRASE/ROOT_PASSWORD/USER_PASSWORD require ASSUME_ERASE=yes."
-fi
+DISK_BYTES="$(lsblk -bdnro SIZE "$DISK")"
+REQUIRED_BYTES=$(( (SWAP_GB + MIN_SYSTEM_GB + 2) * 1024 * 1024 * 1024 ))
+(( DISK_BYTES >= REQUIRED_BYTES )) ||
+    die "Disk is too small: need at least swap (${SWAP_GB} GiB) + system (${MIN_SYSTEM_GB} GiB) + 2 GiB overhead."
 
-# Stage the LUKS passphrase in a root-only tmpfs file and drop the env copy
-# immediately. No trailing newline: cryptsetup --key-file uses the whole file
-# content as the key, and it must match later interactive typing.
-if [[ "$NONINTERACTIVE" == "yes" ]]; then
-    ( umask 077; printf '%s' "$LUKS_PASSPHRASE" > "$LUKS_PASS_FILE" )
-    unset LUKS_PASSPHRASE
-fi
-
-if [[ "$DISK" =~ (nvme|mmcblk) ]]; then
-    ESP="${DISK}p1"
-    CRYPT="${DISK}p2"
-else
-    ESP="${DISK}1"
-    CRYPT="${DISK}2"
-fi
+btrfs filesystem mkswapfile --help >/dev/null 2>&1 ||
+    die "The live ISO's btrfs-progs lacks 'filesystem mkswapfile'."
+btrfs inspect-internal map-swapfile --help >/dev/null 2>&1 ||
+    die "The live ISO's btrfs-progs lacks 'inspect-internal map-swapfile'."
 
 printf '\n'
 printf '============================================================\n'
@@ -246,7 +331,7 @@ printf ' SECURE VOID LINUX INSTALLER\n'
 printf '============================================================\n\n'
 printf 'Target disk: %s\n' "$DISK"
 printf 'User:        %s\n' "$USERNAME"
-printf 'Hostname:    %s\n' "$HOSTNAME"
+printf 'Hostname:    %s\n' "$TARGET_HOSTNAME"
 printf 'Swap:        %s GiB\n' "$SWAP_GB"
 printf 'Timezone:    %s\n\n' "$TIMEZONE"
 printf 'Layout:\n'
@@ -272,11 +357,6 @@ else
         die "Confirmation did not match. No destructive action was performed."
 fi
 
-log "Cleaning previous mounts/mappings"
-swapoff -a 2>/dev/null || true
-umount -R "$MNT" 2>/dev/null || true
-cryptsetup close cryptroot 2>/dev/null || true
-
 log "Creating GPT: ESP + one encrypted system partition"
 wipefs -af "$DISK"
 parted -s "$DISK" \
@@ -288,6 +368,9 @@ parted -s "$DISK" \
 partprobe "$DISK"
 udevadm settle
 
+ESP="$(lsblk -nrpo NAME,PARTN "$DISK" | awk '$2 == 1 { print $1; exit }')"
+CRYPT="$(lsblk -nrpo NAME,PARTN "$DISK" | awk '$2 == 2 { print $1; exit }')"
+
 [[ -b "$ESP" && -b "$CRYPT" ]] ||
     die "Expected partitions were not created."
 
@@ -295,6 +378,7 @@ log "Formatting EFI System Partition"
 mkfs.vfat -F32 -n EFI "$ESP"
 
 log "Creating LUKS1 container"
+CRYPTROOT_OPENED=yes
 if [[ "$NONINTERACTIVE" == "yes" ]]; then
     cryptsetup luksFormat --type luks1 --batch-mode \
         --key-file "$LUKS_PASS_FILE" "$CRYPT"
@@ -309,6 +393,7 @@ log "Creating Btrfs filesystem"
 mkfs.btrfs -f -L voidroot /dev/mapper/cryptroot
 
 log "Creating explicit Btrfs subvolumes"
+TARGET_MOUNTED=yes
 mount /dev/mapper/cryptroot "$MNT"
 
 for subvol in \
@@ -450,12 +535,14 @@ chmod 000 "$MNT/boot/volume.key"
 if [[ "$NONINTERACTIVE" == "yes" ]]; then
     cryptsetup luksAddKey --key-file "$LUKS_PASS_FILE" \
         "$CRYPT" "$MNT/boot/volume.key"
+    shred -u "$LUKS_PASS_FILE" 2>/dev/null || rm -f "$LUKS_PASS_FILE"
+    LUKS_PASS_FILE=""
 else
     cryptsetup luksAddKey "$CRYPT" "$MNT/boot/volume.key"
 fi
 
 log "Configuring hostname, locale and timezone"
-printf '%s\n' "$HOSTNAME" > "$MNT/etc/hostname"
+printf '%s\n' "$TARGET_HOSTNAME" > "$MNT/etc/hostname"
 
 cat > "$MNT/etc/locale.conf" <<'EOF'
 LANG=en_US.UTF-8
@@ -530,13 +617,11 @@ ln -sfn /etc/sv/cronie \
 
 
 log "Creating administrative user: $USERNAME"
-if ! chroot "$MNT" id "$USERNAME" >/dev/null 2>&1; then
-    chroot "$MNT" useradd \
-        -m \
-        -s /bin/bash \
-        -G wheel,network,audio,video,input \
-        "$USERNAME"
-fi
+chroot "$MNT" useradd \
+    -m \
+    -s /bin/bash \
+    -G wheel,network,audio,video,input \
+    "$USERNAME"
 
 mkdir -p "$MNT/etc/sudoers.d"
 cat > "$MNT/etc/sudoers.d/10-wheel" <<'EOF'
@@ -547,11 +632,15 @@ chmod 440 "$MNT/etc/sudoers.d/10-wheel"
 if [[ "$NONINTERACTIVE" == "yes" ]]; then
     log "Setting root and user passwords"
 
-    printf 'root:%s\n' "$ROOT_PASSWORD" |
+    { printf 'root:'; dd if="$ROOT_PASS_FILE" status=none; printf '\n'; } |
         chroot "$MNT" chpasswd -c SHA512
+    shred -u "$ROOT_PASS_FILE" 2>/dev/null || rm -f "$ROOT_PASS_FILE"
+    ROOT_PASS_FILE=""
 
-    printf '%s:%s\n' "$USERNAME" "$USER_PASSWORD" |
+    { printf '%s:' "$USERNAME"; dd if="$USER_PASS_FILE" status=none; printf '\n'; } |
         chroot "$MNT" chpasswd -c SHA512
+    shred -u "$USER_PASS_FILE" 2>/dev/null || rm -f "$USER_PASS_FILE"
+    USER_PASS_FILE=""
 
     ROOT_HASH="$(
         awk -F: '$1 == "root" { print $2 }' "$MNT/etc/shadow"
@@ -570,7 +659,6 @@ if [[ "$NONINTERACTIVE" == "yes" ]]; then
         die "Password for $USERNAME was not written correctly to /etc/shadow."
 
     unset ROOT_HASH USER_HASH
-    unset ROOT_PASSWORD USER_PASSWORD
 else
     printf '\nSet ROOT password:\n'
     chroot "$MNT" passwd root
@@ -655,18 +743,44 @@ set -eu
     exit 1
 }
 
+if [ "${SYSTEM_SNAPSHOT_LOCKED:-0}" != 1 ]; then
+    mkdir -p /run/lock
+    exec 9>/run/lock/system-snapshot.lock
+    flock 9
+fi
+
+create_pair() {
+    DESC="$1"
+    CLEANUP="$2"
+
+    ROOT_NUM="$(
+        snapper --no-dbus -c root create \
+            --print-number \
+            --description "$DESC" \
+            --cleanup-algorithm "$CLEANUP"
+    )"
+
+    if ! VAR_NUM="$(
+        snapper --no-dbus -c var create \
+            --print-number \
+            --description "$DESC" \
+            --cleanup-algorithm "$CLEANUP"
+    )"; then
+        snapper --no-dbus -c root delete "$ROOT_NUM" || true
+        echo "Could not create the matching /var snapshot; removed root snapshot $ROOT_NUM." >&2
+        return 1
+    fi
+
+    printf 'Created root snapshot %s and /var snapshot %s: %s\n' \
+        "$ROOT_NUM" "$VAR_NUM" "$DESC"
+}
+
 case "${1:-}" in
     --timeline)
         ID="$(date -u +%Y%m%dT%H%M%SZ)"
         DESC="paired-timeline:$ID"
 
-        snapper --no-dbus -c root create \
-            --description "$DESC" \
-            --cleanup-algorithm timeline
-
-        snapper --no-dbus -c var create \
-            --description "$DESC" \
-            --cleanup-algorithm timeline
+        create_pair "$DESC" timeline
 
         snapper --no-dbus -c root cleanup all
         snapper --no-dbus -c var cleanup all
@@ -681,13 +795,7 @@ case "${1:-}" in
         ID="$(date -u +%Y%m%dT%H%M%SZ)"
         DESC="paired:$ID:$*"
 
-        snapper --no-dbus -c root create \
-            --description "$DESC" \
-            --cleanup-algorithm number
-
-        snapper --no-dbus -c var create \
-            --description "$DESC" \
-            --cleanup-algorithm number
+        create_pair "$DESC" number
         ;;
 esac
 EOF
@@ -781,9 +889,9 @@ generate_key() {
     chmod 644 "$KEYDIR/$name.crt" "$PUBDIR/$name.cer"
 }
 
-generate_key PK  "$HOSTNAME Secure Boot Platform Key"
-generate_key KEK "$HOSTNAME Secure Boot KEK"
-generate_key db  "$HOSTNAME Secure Boot db"
+generate_key PK  "Void Secure Boot Platform Key"
+generate_key KEK "Void Secure Boot KEK"
+generate_key db  "Void Secure Boot db"
 
 # Void's sbsigntool kernel hook signs with db.key/db.crt and refuses to run
 # unless both are root-owned and not readable by group or others. The public
@@ -854,6 +962,7 @@ mkdir -p \
 
 chroot "$MNT" grub-mkstandalone \
     -O x86_64-efi \
+    --disable-shim-lock \
     -o /root/grub-build/grubx64-unsigned.efi \
     --modules="part_gpt cryptodisk luks gcry_rijndael gcry_sha1 gcry_sha256 gcry_sha512 btrfs normal configfile search search_fs_uuid linux ls cat all_video gfxterm echo reboot halt" \
     "boot/grub/grub.cfg=/root/grub-build/early.cfg"
@@ -890,6 +999,31 @@ set -eu
 KEYDIR=/root/secureboot-keys
 ESP=/boot/efi
 BUILD=/root/grub-build
+STAGE_ID=Void-stage
+STAGE_BOOT=/boot/.void-grub-stage
+OLD_GRUB=/boot/.void-grub-previous
+VOID_EFI="$ESP/EFI/Void/grubx64.efi"
+BOOT_EFI="$ESP/EFI/BOOT/BOOTX64.EFI"
+MODULES_SWITCHED=no
+COMMITTED=no
+
+cleanup() {
+    if [ "$COMMITTED" != yes ] && [ "$MODULES_SWITCHED" = yes ] && [ -d "$OLD_GRUB" ]; then
+        rm -rf /boot/grub
+        mv "$OLD_GRUB" /boot/grub
+        [ ! -f "$VOID_EFI.previous" ] || mv -f "$VOID_EFI.previous" "$VOID_EFI"
+        [ ! -f "$BOOT_EFI.previous" ] || mv -f "$BOOT_EFI.previous" "$BOOT_EFI"
+    fi
+
+    rm -rf "$ESP/EFI/$STAGE_ID"
+    rm -rf "$STAGE_BOOT"
+    rm -f \
+        "$VOID_EFI.new" \
+        "$BOOT_EFI.new" \
+        "$VOID_EFI.previous" \
+        "$BOOT_EFI.previous"
+}
+trap cleanup EXIT
 
 [ "$(id -u)" -eq 0 ] || {
     echo "Run as root." >&2
@@ -905,27 +1039,45 @@ mkdir -p \
     "$BUILD" \
     "$ESP/EFI/Void" \
     "$ESP/EFI/BOOT"
+rm -rf "$STAGE_BOOT" "$OLD_GRUB" "$ESP/EFI/$STAGE_ID"
+mkdir -p "$STAGE_BOOT"
 
-# Refresh /boot/grub/x86_64-efi as well as grub.cfg.  grub-install may write an
-# unsigned EFI loader temporarily; the signed standalone image generated below
-# overwrites it before this helper returns.
+# Build the external module tree away from the active /boot/grub directory.
 grub-install \
     --target=x86_64-efi \
     --efi-directory="$ESP" \
-    --boot-directory=/boot \
-    --bootloader-id=Void \
+    --boot-directory="$STAGE_BOOT" \
+    --bootloader-id="$STAGE_ID" \
     --no-nvram
 
 # Re-derive the btrfs resume_offset so hibernation keeps working if the
 # swapfile's physical location ever changes (balance/defrag).
 RESUME_OFFSET="$(btrfs inspect-internal map-swapfile -r /swap/swapfile 2>/dev/null || true)"
-if [ -n "$RESUME_OFFSET" ]; then
-    sed -i "s|resume_offset=[0-9][0-9]*|resume_offset=$RESUME_OFFSET|" /etc/default/grub
+case "$RESUME_OFFSET" in
+    ''|*[!0-9]*)
+        echo "Could not calculate a numeric Btrfs resume_offset." >&2
+        exit 1
+        ;;
+esac
+
+grep -Eq 'resume_offset=[0-9]+' /etc/default/grub || {
+    echo "Existing GRUB resume_offset is missing." >&2
+    exit 1
+}
+sed -i "s|resume_offset=[0-9][0-9]*|resume_offset=$RESUME_OFFSET|" /etc/default/grub
+
+if [ -f /etc/dracut.conf.d/20-resume.conf ]; then
+    sed -i "s|resume_offset=[0-9][0-9]*|resume_offset=$RESUME_OFFSET|" \
+        /etc/dracut.conf.d/20-resume.conf
 fi
 
-grub-mkconfig -o /boot/grub/grub.cfg
+grub-mkconfig -o "$STAGE_BOOT/grub/grub.cfg"
 
 BTRFS_UUID="$(blkid -s UUID -o value /dev/mapper/cryptroot)"
+[ -n "$BTRFS_UUID" ] || {
+    echo "Could not determine the Btrfs root UUID." >&2
+    exit 1
+}
 
 cat > "$BUILD/early.cfg" <<EOC
 set pager=1
@@ -948,6 +1100,7 @@ EOC
 
 grub-mkstandalone \
     -O x86_64-efi \
+    --disable-shim-lock \
     -o "$BUILD/grubx64-unsigned.efi" \
     --modules="part_gpt cryptodisk luks gcry_rijndael gcry_sha1 gcry_sha256 gcry_sha512 btrfs normal configfile search search_fs_uuid linux ls cat all_video gfxterm echo reboot halt" \
     "boot/grub/grub.cfg=$BUILD/early.cfg"
@@ -955,15 +1108,25 @@ grub-mkstandalone \
 sbsign \
     --key "$KEYDIR/db.key" \
     --cert "$KEYDIR/db.crt" \
-    --output "$ESP/EFI/Void/grubx64.efi" \
+    --output "$VOID_EFI.new" \
     "$BUILD/grubx64-unsigned.efi"
-
-cp "$ESP/EFI/Void/grubx64.efi" \
-   "$ESP/EFI/BOOT/BOOTX64.EFI"
 
 sbverify \
     --cert "$KEYDIR/db.crt" \
-    "$ESP/EFI/Void/grubx64.efi"
+    "$VOID_EFI.new"
+
+cp "$VOID_EFI.new" "$BOOT_EFI.new"
+
+cp -p "$VOID_EFI" "$VOID_EFI.previous"
+cp -p "$BOOT_EFI" "$BOOT_EFI.previous"
+MODULES_SWITCHED=yes
+mv /boot/grub "$OLD_GRUB"
+mv "$STAGE_BOOT/grub" /boot/grub
+
+mv -f "$VOID_EFI.new" "$VOID_EFI"
+mv -f "$BOOT_EFI.new" "$BOOT_EFI"
+COMMITTED=yes
+rm -rf "$OLD_GRUB"
 
 echo "GRUB regenerated and signed."
 EOF
@@ -992,13 +1155,11 @@ set -eu
 ID="$(date -u +%Y%m%dT%H%M%SZ)"
 PRE="xbps-pre:$ID"
 
-snapper --no-dbus -c root create \
-    --description "$PRE" \
-    --cleanup-algorithm number
+mkdir -p /run/lock
+exec 9>/run/lock/system-snapshot.lock
+flock 9
 
-snapper --no-dbus -c var create \
-    --description "$PRE" \
-    --cleanup-algorithm number
+SYSTEM_SNAPSHOT_LOCKED=1 /usr/local/sbin/system-snapshot "$PRE"
 
 if ! xbps-install -Su -y; then
     echo "XBPS update failed; pre-update snapshots were retained." >&2
@@ -1009,13 +1170,7 @@ fi
 
 POST="xbps-post:$ID"
 
-snapper --no-dbus -c root create \
-    --description "$POST" \
-    --cleanup-algorithm number
-
-snapper --no-dbus -c var create \
-    --description "$POST" \
-    --cleanup-algorithm number
+SYSTEM_SNAPSHOT_LOCKED=1 /usr/local/sbin/system-snapshot "$POST"
 
 echo "Update complete with paired / and /var pre/post snapshots."
 EOF
@@ -1069,14 +1224,24 @@ Recommended order:
  10. Protect boot-order changes with the Supervisor Password.
 EOF
 
-log "Creating initial paired installation snapshots"
-chroot "$MNT" /usr/bin/env LANG=C LC_ALL=C /usr/local/sbin/system-snapshot "fresh-secure-void-install"
-
 log "Final package configuration"
 chroot "$MNT" xbps-reconfigure -fa
 
 # xbps-reconfigure can regenerate kernel/initramfs/grub.cfg.
 chroot "$MNT" /usr/local/sbin/secureboot-refresh-grub
+
+log "Verifying signed kernels"
+KERNELS_FOUND=0
+for KERNEL_IMAGE in "$MNT"/boot/vmlinuz-*; do
+    [[ -f "$KERNEL_IMAGE" ]] || continue
+    KERNELS_FOUND=1
+    sbverify --cert "$KEYDIR/db.crt" "$KERNEL_IMAGE" >/dev/null ||
+        die "Kernel Secure Boot signature verification failed: $KERNEL_IMAGE"
+done
+(( KERNELS_FOUND == 1 )) || die "No installed kernel image found in /boot."
+
+log "Creating initial paired installation snapshots"
+chroot "$MNT" /usr/bin/env LANG=C LC_ALL=C /usr/local/sbin/system-snapshot "fresh-secure-void-install"
 
 log "Verifying required installation invariants"
 test -f "$MNT/boot/efi/EFI/Void/grubx64.efi" ||
@@ -1106,14 +1271,20 @@ test -d "$MNT/etc/sv/NetworkManager" ||
 test -x "$MNT/etc/sv/NetworkManager/run" ||
     die "NetworkManager service run script missing."
 
-chroot "$MNT" sh -c 'test -e /var/service/NetworkManager' ||
-    die "NetworkManager service not activated in /var/service."
+test -L "$RUNSVDIR/NetworkManager" ||
+    die "NetworkManager service not activated in the target runsvdir."
+
+[[ "$(readlink "$RUNSVDIR/NetworkManager")" == /etc/sv/NetworkManager ]] ||
+    die "NetworkManager runit link has an unexpected target."
 
 test -x "$MNT/etc/sv/dbus/run" ||
     die "dbus package service missing from /etc/sv."
 
-chroot "$MNT" sh -c 'test -e /var/service/dbus' ||
-    die "dbus service not activated in /var/service."
+test -L "$RUNSVDIR/dbus" ||
+    die "dbus service not activated in the target runsvdir."
+
+[[ "$(readlink "$RUNSVDIR/dbus")" == /etc/sv/dbus ]] ||
+    die "dbus runit link has an unexpected target."
 
 test -e "$MNT/etc/runit/runsvdir/default/dhcpcd" &&
     die "dhcpcd service is activated; it would conflict with NetworkManager."
@@ -1152,7 +1323,7 @@ printf '====================================================================\n'
 printf ' INSTALLATION COMPLETE\n'
 printf '====================================================================\n\n'
 printf 'Disk:            %s\n' "$DISK"
-printf 'Hostname:        %s\n' "$HOSTNAME"
+printf 'Hostname:        %s\n' "$TARGET_HOSTNAME"
 printf 'User:            %s\n' "$USERNAME"
 printf 'LUKS:            LUKS1\n'
 printf '/boot:           encrypted inside @\n'
@@ -1183,8 +1354,13 @@ printf 'AFTER VALIDATION:\n'
 printf '  Back up /root/secureboot-keys to encrypted offline media,\n'
 printf '  then configure UEFI Supervisor Password and enroll PK/KEK/db.\n\n'
 
-printf 'Before rebooting from the live ISO:\n'
-printf '  sync\n'
-printf '  umount -R %s\n' "$MNT"
-printf '  cryptsetup close cryptroot\n'
-printf '  reboot\n'
+log "Unmounting the target and closing cryptroot"
+sync
+umount -R "$MNT" || die "Could not unmount every filesystem below $MNT."
+TARGET_MOUNTED=no
+cryptsetup close cryptroot || die "Could not close /dev/mapper/cryptroot."
+CRYPTROOT_OPENED=no
+trap - EXIT
+
+printf '\nTarget filesystems were unmounted and cryptroot was closed.\n'
+printf 'Reboot with: reboot\n'
